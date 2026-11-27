@@ -413,8 +413,25 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
-    /// state `g`, or for one compute shader.
+    /// state `g`, or for one compute shader (full Tier-1 optimization, cached
+    /// in the pipeline library).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        Self::build(shaders, g, false)
+    }
+
+    /// Tries to load a cached Tier-1 host pipeline from `pipelines.bin` without
+    /// compiling on a miss (`< 1 ms`).
+    pub(crate) fn try_load(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        super::library::with_mode(super::library::Mode::LoadOnly, || Self::build(shaders, g, false))
+    }
+
+    /// Compiles a fast Tier-0 host pipeline using `ShaderFlags::DISABLE_OPTIMIZATIONS`
+    /// (`0x1`) directly on the driver without storing it into `pipelines.bin`.
+    pub(crate) fn new_tier0(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        super::library::with_mode(super::library::Mode::SkipLibrary, || Self::build(shaders, g, true))
+    }
+
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, tier0: bool) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -604,13 +621,17 @@ impl HostPipeline {
         // driver's table differ between runs: `library::with_static_samplers`).
         let _samplers = super::library::with_static_samplers(!samplers.is_empty());
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            let bytes = stages.get(i).and_then(|(s, _)| {
+                if tier0 {
+                    s.dxil_tier0()
+                } else {
+                    s.translated().map(|t| t.host.dxil.as_slice())
+                }
+            });
+            bytes.map_or(D3D12_SHADER_BYTECODE::default(), |dxil| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil.as_ptr().cast(),
+                BytecodeLength: dxil.len(),
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -630,8 +651,10 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline refused");
-                    host.log_messages();
+                    if !super::library::is_load_only() {
+                        tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                        host.log_messages();
+                    }
                     return None;
                 }
             };
@@ -683,8 +706,10 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
-                    host.log_messages();
+                    if !super::library::is_load_only() {
+                        tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
+                        host.log_messages();
+                    }
                     return None;
                 }
             };
@@ -778,7 +803,7 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() {
+        if made.is_err() && rect_gs.is_some() && !super::library::is_load_only() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
@@ -789,8 +814,10 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline refused");
-                host.log_messages();
+                if !super::library::is_load_only() {
+                    tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                    host.log_messages();
+                }
                 return None;
             }
         };

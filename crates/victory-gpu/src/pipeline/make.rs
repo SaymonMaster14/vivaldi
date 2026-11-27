@@ -56,17 +56,17 @@ fn gameplay_worker_cap() -> usize {
     })
 }
 
-/// Minimum free physical RAM (in MiB) before non-screen pipeline workers drop
-/// to a single concurrent compiler (`VICTORY_PIPELINE_MIN_FREE_MB=0` disables).
-/// Prevents multiple driver compiler threads from pushing 16 GiB hosts into
-/// heavy page-file thrashing.
+/// Minimum free physical RAM (in MiB) before non-screen Tier-1 full-opt
+/// workers throttle (`VICTORY_PIPELINE_MIN_FREE_MB=0` disables). Tier-0 fast
+/// compiles (`DisableOptimizations=0x1`) use minimal driver RAM and only
+/// throttle under extreme pressure (< 200 MiB).
 fn min_free_ram_mb() -> u64 {
     static MIN_MB: OnceLock<u64> = OnceLock::new();
     *MIN_MB.get_or_init(|| {
         std::env::var("VICTORY_PIPELINE_MIN_FREE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or_else(|| if crate::residency::limited_host_ram() { 700 } else { 0 })
+            .unwrap_or_else(|| if crate::residency::limited_host_ram() { 500 } else { 0 })
     })
 }
 
@@ -126,6 +126,19 @@ fn non_screen_limit(draws: u64, gameplay_cap: usize, avail_mb: u64, min_free_mb:
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// Whether two-tier cold compilation (`VICTORY_TIER0=1`) is enabled: on a
+/// `pipelines.bin` miss, compile a fast Tier-0 PSO (`DisableOptimizations=0x1`,
+/// ~12-42 ms) immediately so draws never drop, then upgrade to a full Tier-1
+/// PSO in the background and store Tier-1 into `pipelines.bin`.
+fn tier0_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TIER0").is_some_and(|v| v == "1"))
+}
+
+static TIER0_MADE: AtomicU64 = AtomicU64::new(0);
+static TIER1_UPGRADED: AtomicU64 = AtomicU64::new(0);
+static UPGRADING: AtomicU64 = AtomicU64::new(0);
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -133,7 +146,11 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// Full Tier-1 optimized pipeline (loaded from `pipelines.bin` or compiled).
     made: OnceLock<Option<HostPipeline>>,
+    /// Fast Tier-0 pipeline (`DisableOptimizations=0x1`) used immediately on a
+    /// cold miss while Tier-1 compiles in the background.
+    tier0: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -267,6 +284,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            tier0: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -287,6 +305,36 @@ impl Pending {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+
+    /// Fast cold path (`VICTORY_TIER0=1`): tries `pipelines.bin` first (< 1 ms);
+    /// on miss, compiles Tier-0 (`DisableOptimizations=0x1`, ~12-42 ms) and
+    /// returns `true` so a background worker upgrades it to Tier-1 later.
+    fn make_fast(&self) -> bool {
+        if self.made.get().is_some() {
+            return false;
+        }
+        if !super::library::is_empty()
+            && let Some(cached) = HostPipeline::try_load(&self.shaders, self.graphics.as_deref())
+        {
+            let _ = self.made.set(Some(cached));
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return false;
+        }
+        let fast = HostPipeline::new_tier0(&self.shaders, self.graphics.as_deref());
+        let needs_upgrade = fast.is_some();
+        if needs_upgrade {
+            let _ = self.tier0.set(fast);
+            TIER0_MADE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let _ = self.made.set(None);
+        }
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+        needs_upgrade
+    }
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): left out on purpose
@@ -298,6 +346,9 @@ impl Pending {
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     if let Some(why) = p.left_out {
         return Some(format!("left out on purpose: {why}"));
+    }
+    if matches!(p.made.get(), Some(Some(_))) || matches!(p.tier0.get(), Some(Some(_))) {
+        return None;
     }
     match p.made.get() {
         Some(Some(_)) => None,
@@ -384,11 +435,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
-        wait(p, crate::frame::current());
+    if let Some(opt) = p.made.get() {
+        return opt.as_ref();
     }
-    p.made.get()?.as_ref()
+    if let Some(fast) = p.tier0.get() {
+        return fast.as_ref();
+    }
+    start(p, REQUESTED);
+    wait(p, crate::frame::current());
+    if let Some(opt) = p.made.get() {
+        return opt.as_ref();
+    }
+    p.tier0.get()?.as_ref()
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -456,7 +514,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && p.tier0.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -527,6 +585,8 @@ struct Queue {
     /// Non-screen pipelines currently being compiled by general workers.
     active_non_screen: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Tier-0 pipelines waiting to be upgraded to full Tier-1 in the background.
+    upgrade: VecDeque<Arc<Pending>>,
 }
 
 impl Queue {
@@ -538,6 +598,7 @@ impl Queue {
             slow_now: 0,
             active_non_screen: 0,
             requested: VecDeque::new(),
+            upgrade: VecDeque::new(),
         }
     }
 
@@ -585,6 +646,15 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
+    fn pop_next(&mut self, screens_only: bool, slow_limit: usize) -> Option<(Arc<Pending>, bool)> {
+        if let Some(p) = self.pop(screens_only, slow_limit) {
+            return Some((p, false));
+        }
+        if !screens_only && let Some(p) = self.upgrade.pop_front() {
+            return Some((p, true));
+        }
+        None
+    }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -616,31 +686,51 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next(screens_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let tier0 = tier0_enabled();
     loop {
         if !screens_only {
+            let has_fast_work = !queue.screen.is_empty()
+                || !queue.requested.is_empty()
+                || !queue.early.is_empty()
+                || (!queue.slow.is_empty() && queue.slow_now < slow_limit());
             let min_free = min_free_ram_mb();
             let avail_mb = if min_free > 0 { avail_phys_mb() } else { u64::MAX };
-            let limit = non_screen_limit(
-                LAST_DRAWS.load(Ordering::Relaxed),
-                gameplay_worker_cap(),
-                avail_mb,
-                min_free,
-            );
-            if queue.active_non_screen >= limit {
-                let (q, _) = AVAILABLE
-                    .wait_timeout(queue, Duration::from_millis(250))
-                    .unwrap_or_else(|e| e.into_inner());
-                queue = q;
-                continue;
+            let draws = LAST_DRAWS.load(Ordering::Relaxed);
+            if tier0 && has_fast_work {
+                // Tier-0 (`DisableOptimizations=0x1`) takes 4-40 ms and minimal
+                // driver RAM; keep multiple workers draining it rapidly so cold
+                // launches hit playable FPS in seconds instead of stalling on 1 core.
+                let fast_limit = if min_free > 0 && avail_mb < 200 { 2 } else { 6 };
+                if queue.active_non_screen >= fast_limit {
+                    let (q, _) = AVAILABLE
+                        .wait_timeout(queue, Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner());
+                    queue = q;
+                    continue;
+                }
+            } else {
+                // Full Tier-1 compiles (or Tier-1 background upgrades): enforce
+                // gameplay cap and RAM gate; pause background upgrades when RAM
+                // is tight during 3D gameplay.
+                let limit = non_screen_limit(draws, gameplay_worker_cap(), avail_mb, min_free);
+                let pause_upgrade =
+                    tier0 && !has_fast_work && draws > 500 && min_free > 0 && avail_mb < min_free;
+                if pause_upgrade || queue.active_non_screen >= limit {
+                    let (q, _) = AVAILABLE
+                        .wait_timeout(queue, Duration::from_millis(250))
+                        .unwrap_or_else(|e| e.into_inner());
+                    queue = q;
+                    continue;
+                }
             }
         }
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        if let Some((p, is_upgrade)) = queue.pop_next(screens_only, slow_limit()) {
             if !screens_only {
                 queue.active_non_screen += 1;
             }
-            return p;
+            return (p, is_upgrade);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -653,7 +743,7 @@ struct ActiveJob<'a> {
 
 impl Drop for ActiveJob<'_> {
     fn drop(&mut self) {
-        let was_slow = self.pending.was_slow.load(Ordering::Relaxed);
+        let was_slow = self.pending.was_slow.swap(false, Ordering::Relaxed);
         if !self.screens_only || was_slow {
             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             if !self.screens_only {
@@ -701,6 +791,7 @@ fn workers() -> bool {
             gameplay_cap = gameplay_worker_cap(),
             min_free_ram_mb = min_free_ram_mb(),
             affinity_mask = affinity_mask.map(|m| format!("{m:#x}")),
+            tier0 = tier0_enabled(),
             "pipeline workers"
         );
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
@@ -723,13 +814,37 @@ fn workers() -> bool {
                         }
                     }
                     loop {
-                        let p = next(screens_only);
+                        let (p, is_upgrade) = next(screens_only);
                         {
                             let _active = ActiveJob {
                                 screens_only,
                                 pending: &p,
                             };
-                            p.make();
+                            if is_upgrade {
+                                if p.made.get().is_none() {
+                                    p.make();
+                                    TIER1_UPGRADED.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if UPGRADING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                    tracing::info!(
+                                        tier0_made = TIER0_MADE.load(Ordering::Relaxed),
+                                        tier1_upgraded = TIER1_UPGRADED.load(Ordering::Relaxed),
+                                        "tier-1 background pipeline upgrades finished"
+                                    );
+                                }
+                                super::library::save(false);
+                                continue;
+                            }
+                            if tier0_enabled() {
+                                if p.make_fast() {
+                                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                                    queue.upgrade.push_back(p.clone());
+                                    UPGRADING.fetch_add(1, Ordering::Relaxed);
+                                    AVAILABLE.notify_all();
+                                }
+                            } else {
+                                p.make();
+                            }
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
@@ -760,6 +875,8 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            tier0_made = TIER0_MADE.load(Ordering::Relaxed),
+            tier1_upgraded = TIER1_UPGRADED.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }

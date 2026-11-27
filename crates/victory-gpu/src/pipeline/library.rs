@@ -252,12 +252,47 @@ static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// serialise), the pipeline, and since when (`crate::host::now_us`).
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Load from library if present; otherwise compile and store.
+    Normal,
+    /// Only check the library; return error immediately on cache miss without compiling.
+    LoadOnly,
+    /// Skip the library completely (compile directly without storing or counting in `MADE`).
+    SkipLibrary,
+}
+
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Active library access mode on this thread.
+    static MODE: std::cell::Cell<Mode> = const { std::cell::Cell::new(Mode::Normal) };
+}
+
+pub(crate) fn with_mode<R>(mode: Mode, f: impl FnOnce() -> R) -> R {
+    struct Reset(Mode);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MODE.set(self.0);
+        }
+    }
+    let _reset = Reset(MODE.replace(mode));
+    f()
+}
+
+pub(crate) fn is_load_only() -> bool {
+    MODE.get() == Mode::LoadOnly
+}
+
+/// True when the pipeline library currently holds zero pipelines (brand-new
+/// cold launch), so `try_load` can short-circuit without building throwaway
+/// root signatures.
+pub(crate) fn is_empty() -> bool {
+    BLOB.load(Ordering::Relaxed) == 0
+        && library().is_none_or(|l| l.added.load(Ordering::Relaxed) == 0)
 }
 
 /// The pipelines this thread makes while the guard lives have static
@@ -571,8 +606,16 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let mode = MODE.get();
+    if mode == Mode::SkipLibrary {
+        let _call = call("tier0", name);
+        return create();
+    }
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        if mode == Mode::LoadOnly {
+            return Err(windows::core::Error::empty());
+        }
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -597,6 +640,9 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
+    if mode == Mode::LoadOnly {
+        return Err(refused);
+    }
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);

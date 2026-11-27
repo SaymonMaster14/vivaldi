@@ -66,6 +66,10 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Tier-0 DXIL emitted with `ShaderFlags::DISABLE_OPTIMIZATIONS` (`0x1`) for
+    /// near-instant cold PSO compilation; kept in memory only, never persisted.
+    #[cfg(windows)]
+    dxil_tier0: OnceLock<Option<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,6 +122,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                dxil_tier0: OnceLock::new(),
             })
         })
         .clone()
@@ -182,6 +188,20 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
+    }
+
+    /// Tier-0 DXIL (`DisableOptimizations = 0x1`) for fast cold compilation.
+    pub(crate) fn dxil_tier0(&self) -> Option<&[u8]> {
+        self.dxil_tier0
+            .get_or_init(|| {
+                crate::descriptor::host::probe_view_limit();
+                victory_shader::emit::with_disable_opt(true, || {
+                    victory_shader::emit::translate(&self.container)
+                        .ok()
+                        .map(|h| h.dxil)
+                })
+            })
+            .as_deref()
     }
 }
 

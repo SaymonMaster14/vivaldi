@@ -184,7 +184,7 @@ struct Block {
     term: Option<Term>,
 }
 
-/// Function attributes of a `dx.op` declaration.
+/// Function attributes of a `dx.op` declaration or entry function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Attr {
     ReadNone = 1,
@@ -192,6 +192,8 @@ pub(crate) enum Attr {
     ReadOnly = 3,
     /// Barriers.
     NoDuplicate = 4,
+    /// `noinline` + `nounwind` + `optnone` on `main` (DXIL `DisableOptimizations`).
+    OptNone = 5,
 }
 
 struct Func {
@@ -555,14 +557,21 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
+        // Attribute groups 1-4 (and 5 only when `Attr::OptNone` is used, keeping
+        // default bitcode output bit-for-bit identical).
+        let has_optnone = self.funcs.iter().any(|f| f.attr == Some(Attr::OptNone));
+        let attr_count = if has_optnone { 5 } else { 4 };
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
             (2, &[18]),
             (3, &[18, 21]),
             (4, &[12, 18]),
-        ] {
+            (5, &[14, 18, 38]),
+        ]
+        .into_iter()
+        .take(attr_count)
+        {
             let mut r = vec![id, 0xFFFF_FFFF];
             for &k in kinds {
                 r.extend([0, k]);
@@ -571,7 +580,7 @@ impl Module {
         }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        for id in 1..=attr_count as u64 {
             w.record(2, &[id]);
         }
         w.exit();

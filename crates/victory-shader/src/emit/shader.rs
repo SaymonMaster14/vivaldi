@@ -102,6 +102,8 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// DisableOptimizations: DXC `/Od` (`optnone` on entry; no `SFI0` bit).
+    pub const DISABLE_OPTIMIZATIONS: u64 = 1 << 0;
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
     pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
@@ -261,6 +263,40 @@ pub(crate) struct Shader {
     pub entry: usize,
 }
 
+thread_local! {
+    /// Per-thread override for [`dxil_disable_opt`], used by Tier-0 fast compilation.
+    static DISABLE_OPT_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` on the current thread with DXIL `ShaderFlags::DISABLE_OPTIMIZATIONS`
+/// (`0x1`) forced on (`true`) or off (`false`), without touching the global env
+/// setting or disk shader caches.
+pub fn with_disable_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u8>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISABLE_OPT_HERE.set(self.0);
+        }
+    }
+    let _reset = Reset(DISABLE_OPT_HERE.replace(Some(u8::from(on))));
+    f()
+}
+
+/// Experimental DXIL `DisableOptimizations` mode (`VICTORY_DXIL_DISABLE_OPT`):
+/// `0` = off (default), `1` = `ShaderFlags::DISABLE_OPTIMIZATIONS` only (`flag`),
+/// `2` = flag + LLVM `noinline nounwind optnone` attribute on `main` (`1` or `optnone`).
+fn dxil_disable_opt() -> u8 {
+    if let Some(mode) = DISABLE_OPT_HERE.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DXIL_DISABLE_OPT").ok().as_deref().map(str::trim) {
+        Some("flag") => 1,
+        Some("1" | "optnone") => 2,
+        _ => 0,
+    })
+}
+
 impl Shader {
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
@@ -277,7 +313,9 @@ impl Shader {
         let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32, f32, f32, f32, i32]);
         let main_ty = m.func_ty(void, vec![]);
         m.ptr(main_ty);
-        let main = m.function("main", main_ty, None, true);
+        let disable_opt = dxil_disable_opt();
+        let main_attr = (disable_opt == 2).then_some(Attr::OptNone);
+        let main = m.function("main", main_ty, main_attr, true);
         let entry = m.new_block();
         Shader {
             m,
@@ -304,7 +342,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
-            flags: 0,
+            flags: if disable_opt > 0 { flags::DISABLE_OPTIMIZATIONS } else { 0 },
             nonuniform_handles: 0,
             threads: None,
             wave_size: None,
@@ -883,7 +921,11 @@ impl Shader {
             .m
             .md_node(vec![Some(main), Some(name), sigs, resources, props]);
 
-        let ident = self.m.md_str("victory");
+        let ident_str = match std::env::var("VICTORY_DXIL_SALT").ok() {
+            Some(s) if !s.is_empty() => format!("victory-{s}"),
+            _ => "victory".to_owned(),
+        };
+        let ident = self.m.md_str(&ident_str);
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);
