@@ -60,61 +60,40 @@ and verifying visual fidelity pixel-by-pixel with diagnostic frame captures:
   clean submitting-thread preparation from **`50–54 ms` down to `41.1 ms`**,
   and keeping GPU busyness up to **96–100%**.
 
-### 2. Dual-Target Visual & Performance Profiles on 8 GB VRAM
-- **Series S Playable Profile (`1080p`, DLSS Quality/Balanced Preset K + DLSS 3 FG 2×):**
-  - **15.0–16.1 real FPS** (~**30–32 FPS** with DLSS 3 Frame Generation 2×) in
-    world/interior scenes with crisp shadows (`VICTORY_SHADOW_RATE=1`),
-    specular reflections (`VICTORY_AMBIENT_SPECULAR=1`), ambient occlusion
-    (`VICTORY_AMBIENT_SHADE=0.8,0.5`), and zero dark-room crush
-    (`VICTORY_AMBIENT_FLOOR=1.5`).
-  - Eliminated **22 GB/7 min texture-eviction thrashing** by preserving smart
-    VRAM-budget eviction (`VICTORY_TEXTURE_CATCHUP=0`,
-    `VICTORY_TEXTURE_ROOM_PERCENT=87`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1100`,
-    `VICTORY_CARD_BUFFERS_MB=1280`), keeping Peak VRAM safely around
-    **6.6–7.0 GB** on an 8 GB card.
-- **Xbox Series X Full-Fidelity Profile (`2560×1440`, DLSS Quality Preset K + Real BVH RTGI):**
-  - Ported `VICTORY_AMBIENT_RT=<least>,<most>[,<level>]` (from
-    `VIctory-7900XTX`) and added `VICTORY_AMBIENT_FLOOR` to stabilize real
-    hardware-accelerated BVH Ray-Traced Global Illumination
-    (`VICTORY_BVH_BUILDER=1`) indoors and outdoors on 8 GB VRAM without
-    pitch-black rooms or dark water tiles (`VICTORY_WATER_LIGHT=0`).
+### 2. Upstream Sync, Stall Elimination & Parallel Refresh Planning
+- **Submission-lock stall fix (`VICTORY_DYNAMIC_WAIT`, default ON — ported from `fxceless/victory-fork`):** When high-draw outdoor scenes (11k–13k draws/frame) run low on dynamic descriptor slots, draws wait on the landing condvar without taking the submission lock, dropping submission-lock stalls from `12–20 ms` to **`0.0 ms`**.
+- **Parallel `nothing_new` refresh planning (`VICTORY_WIDE_PLAN`, default ON):** Offloads `nothing_new` checks in `refresh_front` and `flush_all` to the worker pool starting at 4 spans (instead of 256), parallelizing **99.9%** of buffer refreshes (`9,319 of 9,330` on worker threads) and cutting refresh overhead down to **`9.6–12.6 ms`**.
+- **Background 64 KiB buffer pool (`ahead.rs`, `VICTORY_BUFFERS_AHEAD=4096` — ported from `foxhound v0.2.0-pre.2`):** Pre-allocates 4,096 × 64 KiB shared + card buffers on a background thread, removing 2.8 s scene-cut stalls and streaming hitches.
+- **Placed-copy read redirection (`VICTORY_PLACED_READS`, default ON — ported from `foxhound v0.2.0-pre.2`):** Eliminates `BEHIND_PLACED` refused card-step waits (`0.00` refused submissions/frame).
+- **Deterministic static sampler order (`pipeline/samplers.rs` — ported from `foxhound v0.2.0-pre.2`):** Primes static samplers before Streamline/DLSS initialization so NVIDIA driver pipeline caches hit reliably without black-material regressions.
+- **Shader & rendering fixes:** Merged `VIctory-NVIDIA` PR #30 (NVIDIA wave32 2-D compute thread ticket `VICTORY_THREAD_TICKET`), ported `foxhound` cloud tile sort (`LdsOrder::looped`) and LDS bounds clamping (`VICTORY_LDS_BOUNDS`), plus `VICTORY_VRAM_BUDGET_MB` for strict 8 GB VRAM ceilings.
 
-### 3. 8 GB / 16 GB Stability & CPU Scaling Improvements
-- **`VICTORY_WIDE_THREADS=<2..=14>`:** Configurable refresh worker pool to
-  match 8C/16T Ryzen CPUs (`VICTORY_THIN_THREADS=12`, `VICTORY_UNDER_THREADS=8`,
-  `VICTORY_LAND_THREADS=6`, `VICTORY_WIDE_THREADS=6`).
-- **Views-lock stall cap (`draw.rs`):** Reduced `!room` descriptor refusal cap
-  from `1024/256` to `64/32`, eliminating 43-second lock stalls under heavy
-  streaming.
-- **`VICTORY_TEXTURE_MAX_DIM`:** Optional maximum texture dimension clamp for
-  tight-VRAM experiments (`resource.rs`, `texture.rs`).
-- **Thin LTO (`lto = "thin"`):** Enabled in `[profile.release]` for faster hot
-  CPU loops across crate boundaries.
-- **Strict visual safety:** Verified and documented regressions to avoid on
-  RTX 4060 (`VICTORY_SMART_BARRIERS=0`, `VICTORY_WATER_LIGHT=0`,
-  `VICTORY_SHADOW_RATE=1`, no `ultraperformance` DLSS NaN blotches, no
-  system-RAM `PORT_CONSTANTS=1` / `INPLACE=1` PCIe x8 stalls).
+### 3. Dual-Target Visual & Performance Profiles on 8 GB VRAM
+- **Series S Playable Profile (`1080p`, DLSS Quality/Balanced Preset K + DLSS 3 FG 2×):**
+  - **15.4–21.2 real FPS** (~**31–42+ FPS** with DLSS 3 Frame Generation 2×) at **DLSS Quality Preset K** and **16.5–22.1 real FPS** (~**33–44+ FPS** with FG 2×) at **DLSS Balanced Preset K** — crisp shadows (`VICTORY_SHADOW_RATE=1`), specular reflections (`VICTORY_AMBIENT_SPECULAR=1`), ambient occlusion (`VICTORY_AMBIENT_SHADE=0.8,0.5`), and zero dark-room crush (`VICTORY_AMBIENT_FLOOR=1.5`), verified pixel-by-pixel.
+  - Eliminated **22 GB/7 min texture-eviction thrashing** by preserving smart VRAM-budget eviction (`VICTORY_TEXTURE_CATCHUP=0`, `VICTORY_TEXTURE_ROOM_PERCENT=87`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1100`, `VICTORY_CARD_BUFFERS_MB=1280`), keeping Peak VRAM safely around **6.7–6.9 GB** on an 8 GB card.
+- **Xbox Series X Full-Fidelity Profile (`2560×1440`, DLSS Quality Preset K + Real BVH RTGI):**
+  - Ported `VICTORY_AMBIENT_RT=<least>,<most>[,<level>]` (from `VIctory-7900XTX`) and added `VICTORY_AMBIENT_FLOOR` to stabilize real hardware-accelerated BVH Ray-Traced Global Illumination (`VICTORY_BVH_BUILDER=1`) indoors and outdoors on 8 GB VRAM without pitch-black rooms or dark water tiles (`VICTORY_WATER_LIGHT=0`).
+
+### 4. 8 GB / 16 GB Stability & CPU Scaling Improvements
+- **`VICTORY_WIDE_THREADS=<2..=14>`:** Configurable refresh worker pool to match 8C/16T Ryzen CPUs (`VICTORY_THIN_THREADS=12`, `VICTORY_UNDER_THREADS=8`, `VICTORY_LAND_THREADS=6`, `VICTORY_WIDE_THREADS=6`).
+- **Views-lock stall cap (`draw.rs`):** Reduced `!room` descriptor refusal cap from `1024/256` to `64/32`, eliminating 43-second lock stalls under heavy streaming.
+- **`VICTORY_TEXTURE_MAX_DIM`:** Optional maximum texture dimension clamp for tight-VRAM experiments (`resource.rs`, `texture.rs`).
+- **Thin LTO (`lto = "thin"`):** Enabled in `[profile.release]` for faster hot CPU loops across crate boundaries.
+- **Strict visual safety:** Verified and documented regressions to avoid on RTX 4060 (`VICTORY_SMART_BARRIERS=0`, `VICTORY_WATER_LIGHT=0`, `VICTORY_SHADOW_RATE=1`, no `ultraperformance` DLSS NaN blotches, no system-RAM `PORT_CONSTANTS=1` / `INPLACE=1` PCIe x8 stalls).
 
 ## Where it stands (measured on RTX 4060 8 GB / Ryzen 7 5700X / 16 GB RAM)
 
 | Milestone / Scenario | Real FPS (rendered) | Displayed FPS (DLSS 3 FG 2×) | Peak VRAM | Notes |
 |---|---|---|---|---|
-| Series S 1080p (DLSS Quality/Balanced K) — interiors / standard scenes | **15.0–16.1 fps** | **30–32 fps** | ~6.8–7.0 GB | Full shadows, AO, specular, zero texture thrash |
-| Series S 1080p — `VICTORY_PORT_CBV=1` GDDR6 zero-fill | **41.1 ms** prep (clean frames) | **~24 fps** CPU ceiling when unlocked | ~6.8–7.0 GB | 24.8k–29.1k CBVs/frame zero-fill; card planning `0.1–0.2 ms` |
-| Series S 1080p — heavy 11.5k–13.1k draw outdoor scenes | **9.5–12.1 fps** | **19–24 fps** | ~7.0 GB | Currently limited by 12–20 ms submission-lock stalls (next target) |
-| Series X 2560×1440 (DLSS Quality K + Real BVH RTGI) | Fidelity showcase | Off (native RTGI) | ~7.5 GB | Pixel-verified Series X lighting, reflections & shadows |
+| **Series S 1080p — DLSS Quality Preset K (Wave 3)** | **15.4–21.2 fps** (avg ~18.8) | **31–42+ fps** | ~6.85 GB | Submitting thread `31.5–36.6 ms`, GPU **90–96% busy**, `0.0 ms` lock stalls |
+| **Series S 1080p — DLSS Balanced Preset K (Wave 3)** | **16.5–22.1 fps** (avg ~18.8) | **33–44+ fps** | ~6.75 GB | Submitting thread **`23.7–35.7 ms`**, 99.9% parallel refreshes, **96% GPU busy** |
+| **Series X 2560×1440 (DLSS Quality K + Real BVH RTGI)** | Fidelity showcase | Off (native RTGI) | ~7.5 GB | Pixel-verified Series X lighting, reflections & shadows |
+| **Baseline before Vivaldi (Series S 1080p)** | ~13–16 fps | ~26–32 fps | ~7.0 GB | Submitting thread `50–54 ms`, `6–10 ms` card planning, `12–20 ms` lock stalls |
 
-### Active roadmap (in progress)
-- Eliminate the **12–20 ms submission-lock stalls** on 11k–13k draw outdoor
-  scenes (`VICTORY_DYNAMIC_WAIT=1` from `fxceless/victory-fork`).
-- Port upstream `foxhound v0.2.0-pre.2` (`ahead.rs` pre-allocated 64 KiB buffer
-  pool to remove streaming hitches, `VICTORY_PLACED_READS=1` to remove 30 ms
-  refused card-step stalls, cloud tile sort fix, violet probe filter, BC7
-  rotation fix, fixed static sampler ordering).
-- Merge upstream `VIctory-NVIDIA` PR #30 (NVIDIA wave32 2-D compute thread
-  ordering) and port `VICTORY_PORT_GUARD=1` (parallel write-guard & refresh
-  planning) to push sustained real open-world Series S FPS comfortably past
-  **15–20+ real FPS (30–40+ FG FPS)** everywhere.
+### Active roadmap (next milestones)
+- Zero-warmup cold-start architecture: per-PSO individual DXIL-hash `ID3D12PipelineLibrary` caching, hot-draw compilation priority queue, and fallback/proxy PSOs.
+- Porting full `VICTORY_PORT_GUARD` shared read/write page-guard locking and selective sub-buffer zero-copy for the 174 MB unified buffer.
 
 ## How to run it
 
