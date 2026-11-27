@@ -461,6 +461,34 @@ fn batches() -> u8 {
     })
 }
 
+/// `VICTORY_SMART_BARRIERS=1`: skip redundant global UAV barriers when the
+/// command list has not executed any UAV-writing shader since its last sync.
+pub(crate) fn smart_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMART_BARRIERS").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_SHADOW_RATE=<n>` (1 = every frame, 2 = every 2nd frame, etc.):
+/// temporal cascade shadow throttling — preserves the previous frame's square
+/// shadow map on skipped frames instead of clearing and re-drawing it.
+pub(crate) fn skip_shadow_frame() -> bool {
+    static RATE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let rate = *RATE.get_or_init(|| {
+        std::env::var("VICTORY_SHADOW_RATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    });
+    rate > 1 && crate::frame::current() % rate != 0
+}
+
+/// True for square 2D depth shadow maps (>= 512x512); never matches the
+/// non-square main scene depth buffer (e.g. 1280x720, 1920x1080, 2560x1440).
+pub(crate) fn is_shadow_dsv(resource: This) -> bool {
+    crate::resource::texture_kind(resource).is_some_and(|(w, h, _)| w == u64::from(h) && h >= 512)
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -550,9 +578,9 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -560,6 +588,9 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// Whether this command list has recorded any shader with UAV stores since
+    /// the last reset or barrier sync (used by `VICTORY_SMART_BARRIERS=1`).
+    uav_dirty: bool,
 }
 
 impl Drop for State {
@@ -724,7 +755,7 @@ pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
-    unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    unwatched: std::collections::HashMap<u64, (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Default for BufferSweep {
@@ -1279,7 +1310,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
     let mut found = Vec::with_capacity(spans.len());
-    let mut next_unwatched = std::collections::HashMap::new();
+    let mut next_unwatched = std::collections::HashMap::with_hasher(
+        std::hash::BuildHasherDefault::<crate::host::AddressHash>::default(),
+    );
     for (shadow, from, to) in spans.values() {
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
@@ -1323,6 +1356,8 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
         self.pipeline = pipeline as usize;
+        // Start dirty so cross-list UAV barriers are never elided on a fresh list.
+        self.uav_dirty = true;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -1772,6 +1807,9 @@ impl State {
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        if skip_shadow_frame() && self.targets.is_empty() && self.depth != 0 && is_shadow_dsv(self.depth as This) {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -4986,6 +5024,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.uav_dirty = true;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -4996,6 +5035,7 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+            self.uav_dirty = true;
             self.batch = None;
         }
     }
@@ -5007,10 +5047,12 @@ impl State {
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
-    pub(crate) fn synced(&mut self) {
+    /// Returns whether any UAV-writing shader had run since the last sync.
+    pub(crate) fn synced(&mut self) -> bool {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
+        std::mem::replace(&mut self.uav_dirty, false)
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
@@ -5079,6 +5121,14 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        if kind != DISPATCH
+            && skip_shadow_frame()
+            && self.targets.is_empty()
+            && self.depth != 0
+            && is_shadow_dsv(self.depth as This)
+        {
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]

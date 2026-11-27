@@ -854,8 +854,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        let mut was_dirty = true;
         if count > 0 {
-            with_state(this, |_, state| state.synced());
+            with_state(this, |_, state| {
+                was_dirty = state.synced();
+            });
+        } else {
+            was_dirty = false;
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
@@ -865,9 +870,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        if (!crate::draw::smart_barriers() || was_dirty)
+            && barriers.iter().any(|b| {
+                b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            })
+        {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -1481,6 +1488,9 @@ extern "system" fn clear_dsv(
         else {
             return;
         };
+        if crate::draw::skip_shadow_frame() && crate::draw::is_shadow_dsv(record.resource) {
+            return;
+        }
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
@@ -1632,7 +1642,14 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
-        with_state(this, |_, state| state.synced());
+        let mut was_dirty = true;
+        with_state(this, |_, state| {
+            was_dirty = state.synced();
+        });
+        if crate::draw::smart_barriers() && !was_dirty {
+            let _ = (flags, control, address, size);
+            return;
+        }
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
@@ -2221,7 +2238,13 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
+        let mut was_dirty = true;
+        with_state(this, |_, state| {
+            was_dirty = state.synced();
+        });
+        if crate::draw::smart_barriers() && !was_dirty {
+            return;
+        }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
