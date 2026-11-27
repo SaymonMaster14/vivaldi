@@ -4678,6 +4678,46 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // Renderer port 5: bind 16-byte-aligned constant buffers
+                        // directly as raw views into their shadow buffer (either
+                        // in-place or fast discrete-GPU card VRAM copy with
+                        // page-coalesced refresh), eliminating per-draw fills
+                        // and card copy steps.
+                        if crate::port_cbv::in_place_on() {
+                            let allow_card = crate::port_cbv::card_on();
+                            match crate::shadow::find(address, u64::from(size))
+                                .filter(|s| s.in_place() || allow_card)
+                            {
+                                Some(shadow) => {
+                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                        if shadow.in_place() {
+                                            crate::port_cbv::in_place(size);
+                                        } else {
+                                            let (start, span_len) = shadow.span();
+                                            let end = start + span_len;
+                                            let (ref_addr, ref_len) = if !shadow.unwatched() {
+                                                const PAGE: u64 = 4096;
+                                                let a = (address & !(PAGE - 1)).max(start);
+                                                let b = address
+                                                    .saturating_add(u64::from(size))
+                                                    .next_multiple_of(PAGE)
+                                                    .min(end);
+                                                (a, b.saturating_sub(a))
+                                            } else {
+                                                (address, u64::from(size))
+                                            };
+                                            if ref_len > 0 {
+                                                shadow.refresh(list, ref_addr, ref_len);
+                                            }
+                                            crate::port_cbv::in_card(size);
+                                        }
+                                        continue;
+                                    }
+                                    crate::port_cbv::copied(false);
+                                }
+                                None => crate::port_cbv::copied(true),
+                            }
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;

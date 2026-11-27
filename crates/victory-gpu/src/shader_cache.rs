@@ -94,6 +94,16 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+        // bytes instead of constant buffer views. Only hashed while on so
+        // translations cached without it are still served without it.
+        if victory_shader::emit::constants_raw() {
+            tracing::info!(
+                "VICTORY_PORT_CBV=1: constant buffers translated as raw views (16-byte aligned zero-fill)"
+            );
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
