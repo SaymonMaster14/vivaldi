@@ -3402,13 +3402,14 @@ impl State {
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
+                        // (`most`), or until the card has room; cap refusals
+                        // per pass tightly so a full 8 GB card never holds
+                        // the views lock and starves VICTORY_THIN workers.
                         tells.tell(index, write, Told::Held(frame + most));
-                        if refused > 1024 {
+                        if refused > 64 {
                             break;
                         }
-                    } else if refused > 256 {
+                    } else if refused > 32 {
                         break;
                     }
                     continue;

@@ -32,6 +32,33 @@ macro_rules! once {
     }};
 }
 
+/// Optional maximum texture dimension (`VICTORY_TEXTURE_MAX_DIM`, e.g. `1024`
+/// or `2048`; off by default). Used with `VICTORY_LEVELS_ON_DEMAND=1` to skip
+/// allocating VRAM tiles and CPU-detiling oversized mip levels on 8 GB GPUs.
+pub(crate) fn max_dim() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MAX_DIM")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.max(64))
+    })
+}
+
+/// Lowest mip level of a `width x height` texture whose dimensions do not
+/// exceed `cap` (always keeps at least the coarsest level).
+fn capped_first_mip(width: u32, height: u32, mips: usize, cap: u32) -> usize {
+    if mips <= 1 {
+        return 0;
+    }
+    let mut level = 0usize;
+    while level + 1 < mips && ((width >> level).max(1) > cap || (height >> level).max(1) > cap) {
+        level += 1;
+    }
+    level
+}
+
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
@@ -1359,6 +1386,10 @@ impl Staging {
         if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
             return u32::MAX;
         }
+        let first = match max_dim() {
+            Some(cap) => first.max(capped_first_mip(self.layout.desc.width, self.layout.desc.height, mips.len(), cap) as u64),
+            None => first,
+        };
         let tail = (self.layout.first_tail_mip as usize).min(mips.len());
         let there = |from: u64, to: u64| {
             to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
