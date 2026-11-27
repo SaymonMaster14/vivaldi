@@ -8679,6 +8679,9 @@ fn wide_plan() -> bool {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
+        static DIRTY_FAST: OnceLock<bool> = OnceLock::new();
+        let dirty_fast = *DIRTY_FAST.get_or_init(|| std::env::var_os("VICTORY_DIRTY_FAST").is_none_or(|v| v != "0"));
+        let snap = (many && dirty_fast).then(crate::watch::ahead_snapshot);
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
@@ -8687,9 +8690,15 @@ fn wide_plan() -> bool {
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+            if many {
+                let same = match &snap {
+                    Some(snap) => shadow.nothing_new_fast(*from, *to - *from, snap),
+                    None => shadow.nothing_new(*from, *to - *from),
+                };
+                if same {
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
             }
             Self::update(shadow, *from, *to);
         });
@@ -8843,11 +8852,21 @@ fn wide_plan() -> bool {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
+                static DIRTY_FAST: OnceLock<bool> = OnceLock::new();
+                let dirty_fast = *DIRTY_FAST.get_or_init(|| std::env::var_os("VICTORY_DIRTY_FAST").is_none_or(|v| v != "0"));
+                let snap = ((refreshes.len() > FEW || beside) && dirty_fast)
+                    .then(crate::watch::ahead_snapshot);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                    if refreshes.len() > FEW || beside {
+                        let same = match &snap {
+                            Some(snap) => shadow.nothing_new_fast(*from, *to - *from, snap),
+                            None => shadow.nothing_new(*from, *to - *from),
+                        };
+                        if same {
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
                     }
                     Self::update(shadow, *from, *to);
                 });

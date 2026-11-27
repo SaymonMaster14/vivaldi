@@ -59,6 +59,18 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        self.dirty_log.push((now, page));
+        if self.dirty_log.len() > 8192 {
+            let cut = self.dirty_log.len() / 2;
+            let mut floor = self.dirty_floor;
+            for &(w, _) in &self.dirty_log[..cut] {
+                if w > floor {
+                    floor = w;
+                }
+            }
+            self.dirty_floor = floor;
+            self.dirty_log.drain(..cut);
+        }
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -134,6 +146,10 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// Recent `(asking, page)` writes for lock-free [`AheadSnapshot`] checks;
+    /// every write with `asking > dirty_floor` is guaranteed to appear here.
+    dirty_log: Vec<(u64, usize)>,
+    dirty_floor: u64,
 }
 
 /// Read by many threads at once (a submission's refreshes run on several),
@@ -148,6 +164,8 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    dirty_log: Vec::new(),
+    dirty_floor: 0,
 });
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
@@ -748,6 +766,72 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+/// Flush-scoped read-only snapshot of `Journal::ahead` and recent dirty pages,
+/// enabling lock-free per-span `nothing_new` checks across worker threads
+/// without `JOURNAL.read()` RwLock contention or `BTreeMap` walks.
+pub(crate) struct AheadSnapshot {
+    ahead: Vec<(usize, usize)>,
+    floor: u64,
+    /// Sorted by page, deduplicated keeping max asking per page.
+    recent: Vec<(usize, u64)>,
+}
+
+impl AheadSnapshot {
+    /// Returns `true` if `[start, end)` is covered by `ahead` and no page in it
+    /// was written after `taken_at` (guaranteed exact when `taken_at >= floor`).
+    /// Returns `false` if dirty, uncovered, or older than `floor` (caller falls
+    /// back to [`nothing_new`]).
+    #[inline]
+    pub(crate) fn clean_for(&self, start: usize, end: usize, taken_at: u64) -> bool {
+        if taken_at == 0 || taken_at < self.floor || self.ahead.is_empty() {
+            return false;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if !self.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            return false;
+        }
+        let idx = self.recent.partition_point(|&(p, _)| p < first);
+        for &(p, w) in &self.recent[idx..] {
+            if p >= last {
+                break;
+            }
+            if w > taken_at {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Builds an [`AheadSnapshot`] under a single shared `JOURNAL.read()`.
+pub(crate) fn ahead_snapshot() -> AheadSnapshot {
+    let j = journal();
+    if j.ahead.is_empty() {
+        return AheadSnapshot {
+            ahead: Vec::new(),
+            floor: j.dirty_floor,
+            recent: Vec::new(),
+        };
+    }
+    let ahead = j.ahead.clone();
+    let floor = j.dirty_floor;
+    let mut recent: Vec<(usize, u64)> = j.dirty_log.iter().map(|&(w, p)| (p, w)).collect();
+    drop(j);
+    recent.sort_unstable();
+    // Deduplicate by page, keeping the highest asking number (last in sorted order).
+    let mut out = 0usize;
+    for i in 0..recent.len() {
+        if out > 0 && recent[out - 1].0 == recent[i].0 {
+            recent[out - 1].1 = recent[i].1;
+        } else {
+            recent[out] = recent[i];
+            out += 1;
+        }
+    }
+    recent.truncate(out);
+    AheadSnapshot { ahead, floor, recent }
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -3244,6 +3328,24 @@ mod parts_tests {
     use super::*;
 
     #[test]
+    fn ahead_snapshot_matches_recent_dirty_pages() {
+        let snap = AheadSnapshot {
+            ahead: vec![(10, 30)],
+            floor: 5,
+            recent: vec![(12, 6), (20, 9)],
+        };
+        // Below floor -> conservative false
+        assert!(!snap.clean_for(15 * PAGE, 18 * PAGE, 4));
+        // Clean range not intersecting any dirty page
+        assert!(snap.clean_for(15 * PAGE, 18 * PAGE, 5));
+        // Range touching page 12 (written at 6): dirty at 5, clean at 6
+        assert!(!snap.clean_for(12 * PAGE, 14 * PAGE, 5));
+        assert!(snap.clean_for(12 * PAGE, 14 * PAGE, 6));
+        // Uncovered range -> false
+        assert!(!snap.clean_for(30 * PAGE, 32 * PAGE, 10));
+    }
+
+    #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
             written: BTreeMap::new(),
@@ -3251,6 +3353,8 @@ mod parts_tests {
             ahead: Vec::new(),
             ahead_asked: 0,
             kept: false,
+            dirty_log: Vec::new(),
+            dirty_floor: 0,
         };
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3), 0);
