@@ -19,7 +19,7 @@ conducted on one mid-range PC:
 
 | Component | Specification |
 |---|---|
-| **GPU** | NVIDIA GeForce RTX 4060 8 GB GDDR6 (PCIe 4.0 x8, 272 GB/s, Driver 610.47) |
+| **GPU** | NVIDIA GeForce RTX 4060 8 GB GDDR6 (PCIe 4.0 x8, Resizable BAR 8 GiB, 272 GB/s, Driver 610.47) |
 | **CPU** | AMD Ryzen 7 5700X (8 cores / 16 threads) |
 | **RAM** | 16 GB DDR4 |
 | **OS** | Windows 11 x64 (Hardware-Accelerated GPU Scheduling enabled) |
@@ -82,17 +82,26 @@ and verifying visual fidelity pixel-by-pixel with diagnostic frame captures:
 - **Thin LTO (`lto = "thin"`):** Enabled in `[profile.release]` for faster hot CPU loops across crate boundaries.
 - **Strict visual safety:** Verified and documented regressions to avoid on RTX 4060 (`VICTORY_SMART_BARRIERS=0`, `VICTORY_WATER_LIGHT=0`, `VICTORY_SHADOW_RATE=1`, no `ultraperformance` DLSS NaN blotches, no system-RAM `PORT_CONSTANTS=1` / `INPLACE=1` PCIe x8 stalls).
 
+### 5. Wave 4 — Zero-Recompile Launch, Tier-0 Cold Compile, Resizable BAR & Lock-Free Dirty Checks
+- **Static-sampler `pipelines.bin` caching (default ON when `samplers::on()`):** Because `pipeline/samplers.rs` primes all 24 static samplers in fixed deterministic order before Streamline/DLSS and any PSO creation, static-sampler pipelines are now cached in `pipelines.bin` without LUT/sampler mismatch. Cuts warm-launch compiles from **`made=1,600–1,766` down to `made=0, loaded=3,310`** in ~4 s wall time (verified in full 1080p diagnostic captures).
+- **Memory-gated, affinity-pinned, gameplay-throttled pipeline scheduler (`pipeline/make.rs`):** Pins non-screen compiler workers to upper logical cores (`VICTORY_PIPELINE_AFFINITY=1`, mask `0xFFF0` on 16T CPUs), caps background Tier-1 concurrency during 3D gameplay (`VICTORY_PIPELINE_GAMEPLAY_WORKERS=2`), and gates Tier-1 compiles on available physical RAM (`VICTORY_PIPELINE_MIN_FREE_MB=500`) to prevent 16 GB page-file thrashing.
+- **DXIL `DisableOptimizations` (`0x1`) Tier-0 + Tier-1 hot-swap (`VICTORY_TIER0=1`):** Empirically measured on the 8 slowest p99 cold PSOs on RTX 4060 (`nvwgf2umx.dll`): setting `ShaderFlags::DISABLE_OPTIMIZATIONS = 0x1` cuts cold compile wall time from **`37.2 s` (`35,118 ms`) down to `3.0 s` (`2,019 ms`, `8/8 OK`)**, reducing individual 2–5 s shaders to **`12–42 ms` (118×–162× faster)**. Enabling `VICTORY_SHADER_OPT=127` (4-dword vectorized loads) also cuts full-opt compile time by **-18% total (-46% on the 11.5 s worst PSO)**.
+- **Resizable BAR write-combined buffers (`VICTORY_WC_BAR=1`):** Places write-combined shadow buffers directly in `D3D12_HEAP_TYPE_GPU_UPLOAD` (8 GiB BAR1 on RTX 4060), cutting GPU compare passes by **-94% (`393 → 25/frame`)**, reducing GPU-to-CPU readback wait from `15–25 ms` to **`6.3–9.5 ms`**, and reclaiming **+200 MB** of 16 GB host RAM.
+- **Lock-free dirty-page `AheadSnapshot` (`VICTORY_DIRTY_FAST=1`, default ON):** Snapshots `Journal::ahead` and recent dirty pages once per flush (`watch.rs`) and adds lock-free `Shadow::clean_whole` + `Shadow::pending_count` (`shadow.rs`), eliminating thousands of per-span mutex/RwLock acquisitions and `BTreeMap` walks.
+- **Full-resolution 1080p diagnostic captures (`VICTORY_CAPTURE_FULL=1`) & calibrated lighting:** Captures native 1920×1080 PNGs (`capture.rs`) and pairs `VICTORY_AMBIENT_ONCE=1` + `VICTORY_AMBIENT=0.65–0.75` + `VICTORY_AMBIENT_SPECULAR=0.30–0.35` + `VICTORY_AMBIENT_SPECULAR_ALPHA=1` (no artificial `AMBIENT_FLOOR=1.5` washout).
+
 ## Where it stands (measured on RTX 4060 8 GB / Ryzen 7 5700X / 16 GB RAM)
 
 | Milestone / Scenario | Real FPS (rendered) | Displayed FPS (DLSS 3 FG 2×) | Peak VRAM | Notes |
 |---|---|---|---|---|
-| **Series S 1080p — DLSS Quality Preset K (Wave 3)** | **15.4–21.2 fps** (avg ~18.8) | **31–42+ fps** | ~6.85 GB | Submitting thread `31.5–36.6 ms`, GPU **90–96% busy**, `0.0 ms` lock stalls |
-| **Series S 1080p — DLSS Balanced Preset K (Wave 3)** | **16.5–22.1 fps** (avg ~18.8) | **33–44+ fps** | ~6.75 GB | Submitting thread **`23.7–35.7 ms`**, 99.9% parallel refreshes, **96% GPU busy** |
+| **Series S 1080p — DLSS Quality Preset K (Wave 4)** | **16.5–21.2 fps** (steady ~17–19) | **33–42+ fps** | ~6.8–7.0 GB | **`made=0, loaded=3,310`**, GPU **98.2–99.5% busy**, `copying back 6.3–7.5 ms`, `MinFreeRAM 273 MB` |
+| **Series S 1080p — DLSS Balanced Preset K (Wave 4)** | **16.9–22.1 fps** | **34–44+ fps** | ~6.8–6.98 GB | **`AvgGPUUtil 97.7%`**, `MinFreeRAM 330 MB`, `-94%` GPU compare passes via Resizable BAR |
 | **Series X 2560×1440 (DLSS Quality K + Real BVH RTGI)** | Fidelity showcase | Off (native RTGI) | ~7.5 GB | Pixel-verified Series X lighting, reflections & shadows |
-| **Baseline before Vivaldi (Series S 1080p)** | ~13–16 fps | ~26–32 fps | ~7.0 GB | Submitting thread `50–54 ms`, `6–10 ms` card planning, `12–20 ms` lock stalls |
+| **Baseline before Vivaldi (Series S 1080p)** | ~13–16 fps | ~26–32 fps | ~7.0 GB | Submitting thread `50–54 ms`, `6–10 ms` card planning, `12–20 ms` lock stalls, ~1,700 compiles/boot |
 
 ### Active roadmap (next milestones)
-- Zero-warmup cold-start architecture: per-PSO individual DXIL-hash `ID3D12PipelineLibrary` caching, hot-draw compilation priority queue, and fallback/proxy PSOs.
+- Eliminate double-translation in `VICTORY_TIER0=1` (emit Tier-0 + Tier-1 DXIL from a single IR pass) so 100% cold launches reach playable gameplay in seconds with zero warmup.
+- Translator IR shrink (if-conversion of small side-effect-free hammocks, typed `float` phis, `VICTORY_SHADER_OPT=127` default) to cut both cold compile time and GPU shader execution time.
 - Porting full `VICTORY_PORT_GUARD` shared read/write page-guard locking and selective sub-buffer zero-copy for the 174 MB unified buffer.
 
 ## How to run it
