@@ -26,6 +26,103 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Draws per frame reported by the host's frame meter; used to throttle
+/// background non-screen shader compilation while 3D gameplay is active.
+static LAST_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Updates the recent draws-per-frame count so background pipeline workers can
+/// yield CPU cores during 3D gameplay and run full speed in menus/loading.
+pub(crate) fn note_draws(draws: u64) {
+    let prev = LAST_DRAWS.swap(draws, Ordering::Relaxed);
+    if prev > 500 && draws <= 500 {
+        AVAILABLE.notify_all();
+    }
+}
+
+/// Concurrent non-screen workers allowed during 3D gameplay (`draws > 500`).
+/// `VICTORY_PIPELINE_GAMEPLAY_WORKERS=0` disables the gameplay cap.
+fn gameplay_worker_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        match std::env::var("VICTORY_PIPELINE_GAMEPLAY_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            Some(0) => usize::MAX,
+            Some(n) => n.clamp(1, 64),
+            None if crate::residency::limited_host_ram() => 2,
+            None => 4,
+        }
+    })
+}
+
+/// Minimum free physical RAM (in MiB) before non-screen pipeline workers drop
+/// to a single concurrent compiler (`VICTORY_PIPELINE_MIN_FREE_MB=0` disables).
+/// Prevents multiple driver compiler threads from pushing 16 GiB hosts into
+/// heavy page-file thrashing.
+fn min_free_ram_mb() -> u64 {
+    static MIN_MB: OnceLock<u64> = OnceLock::new();
+    *MIN_MB.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_MIN_FREE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| if crate::residency::limited_host_ram() { 700 } else { 0 })
+    })
+}
+
+/// Logical-core affinity mask for background non-screen compiler threads,
+/// leaving logical cores 0..3 for the title and submission threads on >=8T CPUs.
+fn worker_affinity_mask(processors: usize, enabled: bool) -> Option<usize> {
+    if !enabled || !(8..=64).contains(&processors) {
+        return None;
+    }
+    let all = if processors >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        (1usize << processors) - 1
+    };
+    let mask = all & !0xFusize;
+    (mask != 0).then_some(mask)
+}
+
+fn affinity_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_AFFINITY").is_none_or(|v| v != "0"))
+}
+
+/// Available physical host RAM in MiB, refreshed at most once every 250 ms.
+fn avail_phys_mb() -> u64 {
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+    static CACHED_MB: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = crate::host::coarse_ms();
+    let next = NEXT_MS.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT_MS
+            .compare_exchange(next, now.saturating_add(250), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: zeroed MEMORYSTATUSEX with dwLength initialized.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            CACHED_MB.store(status.ullAvailPhys >> 20, Ordering::Relaxed);
+        }
+    }
+    CACHED_MB.load(Ordering::Relaxed)
+}
+
+fn non_screen_limit(draws: u64, gameplay_cap: usize, avail_mb: u64, min_free_mb: u64) -> usize {
+    let mut limit = usize::MAX;
+    if draws > 500 {
+        limit = limit.min(gameplay_cap);
+    }
+    if min_free_mb > 0 && avail_mb < min_free_mb {
+        limit = limit.min(1);
+    }
+    limit.max(1)
+}
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -427,6 +524,8 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    /// Non-screen pipelines currently being compiled by general workers.
+    active_non_screen: usize,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -437,6 +536,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            active_non_screen: 0,
             requested: VecDeque::new(),
         }
     }
@@ -519,10 +619,51 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        if !screens_only {
+            let min_free = min_free_ram_mb();
+            let avail_mb = if min_free > 0 { avail_phys_mb() } else { u64::MAX };
+            let limit = non_screen_limit(
+                LAST_DRAWS.load(Ordering::Relaxed),
+                gameplay_worker_cap(),
+                avail_mb,
+                min_free,
+            );
+            if queue.active_non_screen >= limit {
+                let (q, _) = AVAILABLE
+                    .wait_timeout(queue, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
+                queue = q;
+                continue;
+            }
+        }
         if let Some(p) = queue.pop(screens_only, slow_limit()) {
+            if !screens_only {
+                queue.active_non_screen += 1;
+            }
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+struct ActiveJob<'a> {
+    screens_only: bool,
+    pending: &'a Pending,
+}
+
+impl Drop for ActiveJob<'_> {
+    fn drop(&mut self) {
+        let was_slow = self.pending.was_slow.load(Ordering::Relaxed);
+        if !self.screens_only || was_slow {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.screens_only {
+                queue.active_non_screen = queue.active_non_screen.saturating_sub(1);
+            }
+            if was_slow {
+                queue.slow_now = queue.slow_now.saturating_sub(1);
+            }
+            AVAILABLE.notify_all();
+        }
     }
 }
 
@@ -546,14 +687,22 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
         let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            processors,
             crate::residency::limited_host_ram(),
         );
-        tracing::info!(workers, "pipeline workers");
+        let affinity_mask = worker_affinity_mask(processors, affinity_enabled());
+        tracing::info!(
+            workers,
+            gameplay_cap = gameplay_worker_cap(),
+            min_free_ram_mb = min_free_ram_mb(),
+            affinity_mask = affinity_mask.map(|m| format!("{m:#x}")),
+            "pipeline workers"
+        );
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let screens_only = i >= workers;
@@ -564,19 +713,23 @@ fn workers() -> bool {
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
                     let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
+                    // SAFETY: plain calls on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
                         let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
+                        if !screens_only && let Some(mask) = affinity_mask {
+                            let _ = SetThreadAffinityMask(GetCurrentThread(), mask);
+                        }
                     }
                     loop {
                         let p = next(screens_only);
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
+                        {
+                            let _active = ActiveJob {
+                                screens_only,
+                                pending: &p,
+                            };
+                            p.make();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
@@ -628,6 +781,19 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    #[test]
+    fn non_screen_scheduler_caps_during_gameplay_and_low_ram() {
+        assert_eq!(non_screen_limit(12, 2, 4096, 700), usize::MAX);
+        assert_eq!(non_screen_limit(5000, 2, 4096, 700), 2);
+        assert_eq!(non_screen_limit(5000, 4, 4096, 700), 4);
+        assert_eq!(non_screen_limit(5000, 4, 500, 700), 1);
+        assert_eq!(non_screen_limit(12, 2, 500, 700), 1);
+        assert_eq!(non_screen_limit(12, 2, 500, 0), usize::MAX);
+        assert_eq!(worker_affinity_mask(4, true), None);
+        assert_eq!(worker_affinity_mask(16, false), None);
+        assert_eq!(worker_affinity_mask(16, true), Some(0xFFF0));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

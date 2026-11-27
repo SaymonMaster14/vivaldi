@@ -297,12 +297,15 @@ impl Drop for StaticSamplers {
     }
 }
 
-/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
-/// loaded from and stored in the library too, as before.
+/// Pipelines with static samplers are loaded from and stored in the library
+/// by default when `samplers::on()` guarantees a fixed static-sampler table
+/// order across processes (`VICTORY_LIBRARY_STATIC_SAMPLERS=0` forces them
+/// out of the library; `=1` forces them in even without `samplers::on()`).
 fn static_samplers_kept() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS") {
+        Some(v) => v == "1",
+        None => super::samplers::on(),
     })
 }
 
@@ -845,13 +848,19 @@ mod tests {
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
     }
 
-    /// A pipeline with static samplers is made, not looked up in the library
-    /// (with or without a host); the guard gives the setting back.
+    /// Static-sampler pipelines are kept in the library by default when
+    /// `samplers::on()` provides a fixed sampler order across processes; when
+    /// `STATIC_SAMPLERS` is active, `pipeline` skips the library.
     #[test]
-    fn pipelines_with_static_samplers_skip_the_library() {
+    fn pipelines_with_static_samplers_skip_the_library_when_not_kept() {
+        {
+            let _kept = with_static_samplers(true);
+            assert_eq!(STATIC_SAMPLERS.get(), !static_samplers_kept());
+        }
         let looked = std::cell::Cell::new(false);
         {
-            let _guard = with_static_samplers(true);
+            let prev = STATIC_SAMPLERS.replace(true);
+            let _restore = StaticSamplers(prev);
             let made = pipeline(
                 "with static samplers",
                 |_, _| {

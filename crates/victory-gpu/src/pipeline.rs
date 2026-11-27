@@ -773,6 +773,13 @@ mod make;
 #[cfg(windows)]
 pub(crate) mod samplers;
 
+/// Updates recent draws/frame so background pipeline workers can throttle
+/// during 3D gameplay and run uncapped in menus/loading.
+#[cfg(windows)]
+pub(crate) fn note_draws(draws: u64) {
+    make::note_draws(draws);
+}
+
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
 #[cfg(windows)]
