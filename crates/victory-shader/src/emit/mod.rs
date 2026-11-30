@@ -125,7 +125,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, with_disable_opt,
+    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, with_disable_opt, with_tier0_capture,
 };
 
 /// The loop limit without an override: 2^20.
@@ -324,6 +324,19 @@ pub fn rdna_float() -> u32 {
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
         parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+    })
+}
+
+/// Opt-in relaxed float lowering on non-RDNA hosts (`VICTORY_RELAXED_FLOAT`,
+/// decimal or `0x` hex subset of [`rdna`] bits; default `0`).
+/// Elides exact signed-zero/NaN fixup wrappers (`MAX_MIN=1`, `LEGACY=2`,
+/// `MED3=4`, `FRACT=8`) to reduce DXIL size, backend compile time, and GPU ALU
+/// work. Part of [`host_settings`], so the shader cache keys on it automatically.
+pub fn relaxed_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_RELAXED_FLOAT").ok();
+        parse_set(value.as_deref(), 0, rdna::ALL)
     })
 }
 

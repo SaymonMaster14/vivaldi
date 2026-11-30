@@ -141,15 +141,26 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+    host_shader_with_tier0(container).map(|(shader, _)| shader)
+}
+
+/// The translation of a console shader container along with its optional
+/// single-pass Tier-0 DXIL (`DisableOptimizations = 0x1`), from the cache
+/// when present. On a miss, emits both Tier-1 and Tier-0 in one translator
+/// pass (+~0.2 ms) and caches both together.
+pub(crate) fn host_shader_with_tier0(container: &[u8]) -> Result<(HostShader, Option<Vec<u8>>), String> {
+    let translate = |c: &[u8]| {
+        let (res, tier0) = victory_shader::emit::with_tier0_capture(|| victory_shader::emit::translate(c));
+        res.map(|s| (s, tier0)).map_err(|e| e.to_string())
+    };
+    let (shader, tier0) = match CACHE.get() {
+        Some(cache) => cached_pair(cache, &build(), container, translate),
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
-    Ok(shader)
+    Ok((shader, tier0))
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -159,7 +170,7 @@ struct Translate<F> {
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<(HostShader, Option<Vec<u8>>), String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         "shader.dxil"
     }
@@ -169,17 +180,27 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader))
+        let (shader, tier0) = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        Ok(encode_pair(&shader, tier0.as_deref()))
     }
 }
 
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    cached_pair(cache, build, container, |c| translate(c).map(|s| (s, None))).map(|(s, _)| s)
+}
+
+fn cached_pair(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<(HostShader, Option<Vec<u8>>), String> + Send + Sync,
+) -> Result<(HostShader, Option<Vec<u8>>), String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -189,7 +210,7 @@ fn cached(
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        if let Some(pair) = std::fs::read(&path).ok().and_then(|b| decode_pair(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
@@ -197,7 +218,7 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return Ok(shader);
+            return Ok(pair);
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
@@ -207,6 +228,7 @@ fn cached(
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC_V2: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -243,8 +265,13 @@ fn root_type(code: u32) -> RootType {
 }
 
 /// Little-endian words and length-prefixed lists.
+#[cfg(test)]
 fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    encode_pair(s, None)
+}
+
+fn encode_pair(s: &HostShader, tier0: Option<&[u8]>) -> Vec<u8> {
+    let mut out = if tier0.is_some() { MAGIC_V2.to_vec() } else { MAGIC.to_vec() };
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -297,10 +324,19 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    if let Some(dxil0) = tier0 {
+        word(&mut out, dxil0.len() as u32);
+        out.extend(dxil0);
+    }
     out
 }
 
+#[cfg(test)]
 fn decode(bytes: &[u8]) -> Option<HostShader> {
+    decode_pair(bytes).map(|(s, _)| s)
+}
+
+fn decode_pair(bytes: &[u8]) -> Option<(HostShader, Option<Vec<u8>>)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -317,9 +353,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         }
     }
     let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
+    let magic = r.take(4)?;
+    let has_tier0 = if magic == MAGIC {
+        false
+    } else if magic == MAGIC_V2 {
+        true
+    } else {
         return None;
-    }
+    };
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.word()? as usize;
@@ -365,17 +406,26 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-    })
+    let tier0 = if has_tier0 {
+        let bytes = r.list()?;
+        (!bytes.is_empty()).then_some(bytes)
+    } else {
+        None
+    };
+    r.0.is_empty().then_some((
+        HostShader {
+            stage,
+            dxil,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+        },
+        tier0,
+    ))
 }
 
 #[cfg(test)]
@@ -410,6 +460,22 @@ mod tests {
                 shift: 5,
             }],
         }
+    }
+
+    #[test]
+    fn tier0_round_trips_in_vsh2() {
+        let s = shader();
+        let tier0 = b"DXBC tier0 fast".to_vec();
+        let encoded = encode_pair(&s, Some(&tier0));
+        assert_eq!(&encoded[..4], MAGIC_V2);
+        let (decoded, decoded_tier0) = decode_pair(&encoded).unwrap();
+        assert_eq!(decoded, s);
+        assert_eq!(decoded_tier0.as_deref(), Some(tier0.as_slice()));
+        let v1 = encode(&s);
+        assert_eq!(&v1[..4], MAGIC);
+        let (decoded_v1, none_tier0) = decode_pair(&v1).unwrap();
+        assert_eq!(decoded_v1, s);
+        assert!(none_tier0.is_none());
     }
 
     #[test]

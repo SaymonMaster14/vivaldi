@@ -2219,12 +2219,111 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+/// Whether enhanced barrier groups are inspected to skip global UAV barriers
+/// for pure non-UAV transitions (e.g. RT/DS/copy-to-SRV texture layout changes
+/// that `ensure_state` already tracks, or `SYNC_NONE` barriers).
+/// Off by default (opt-in `VICTORY_EXACT_BARRIERS=1`): not yet shown to raise
+/// frame rate on an RTX 4060; without it every non-empty `Barrier()` call
+/// emits a global UAV barrier as before.
+pub(crate) fn exact_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_BARRIERS").is_some_and(|v| v == "1"))
+}
+
+static BARRIERS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BARRIERS_ELIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Inspects a `D3D12_BARRIER_GROUP` array and returns `true` only if at least
+/// one barrier actually requires a host UAV execution/memory wait.
+///
+/// Uses standard D3D12 Enhanced Barriers ABI:
+/// - `D3D12_BARRIER_GROUP` (16 B): `{ Type: u32, NumBarriers: u32, pBarriers: *const u8 }`
+/// - `GLOBAL` (0, stride 16 B), `TEXTURE` (1, stride 64 B), `BUFFER` (2, stride 40 B),
+///   all starting with `{ SyncBefore: u32, SyncAfter: u32, AccessBefore: u32, AccessAfter: u32 }`.
+pub(crate) fn barrier_groups_need_uav_wait(count: u32, groups: *const u8) -> bool {
+    if count == 0 {
+        return false;
+    }
+    if !exact_barriers() || groups.is_null() {
+        return true;
+    }
+    // D3D12_BARRIER_ACCESS bits that can write through shaders/copies/RTAS:
+    // COMMON (0), UNORDERED_ACCESS (0x10), STREAM_OUTPUT (0x100),
+    // COPY_DEST (0x400), RAYTRACING_ACCELERATION_STRUCTURE_WRITE (0x8000).
+    const BUF_WRITE_ACCESS: u32 = 0x0010 | 0x0100 | 0x0400 | 0x8000;
+    const TEX_UAV_ACCESS: u32 = 0x0010;
+    // Cap loop defensively against malformed counts.
+    if count > 4096 {
+        return true;
+    }
+    let mut needs_wait = false;
+    for i in 0..count as usize {
+        // SAFETY: title passed an array of `count` D3D12_BARRIER_GROUP structs.
+        let (kind, num, ptr) = unsafe {
+            let g = groups.add(i * 16);
+            let kind = g.cast::<u32>().read_unaligned();
+            let num = g.add(4).cast::<u32>().read_unaligned();
+            let ptr = g.add(8).cast::<*const u8>().read_unaligned();
+            (kind, num, ptr)
+        };
+        if num == 0 || ptr.is_null() {
+            continue;
+        }
+        if num > 65536 {
+            needs_wait = true;
+            break;
+        }
+        let (stride, access_mask) = match kind {
+            0 => (16usize, BUF_WRITE_ACCESS), // D3D12_BARRIER_TYPE_GLOBAL
+            1 => (64usize, TEX_UAV_ACCESS),   // D3D12_BARRIER_TYPE_TEXTURE
+            2 => (40usize, BUF_WRITE_ACCESS), // D3D12_BARRIER_TYPE_BUFFER
+            _ => {
+                needs_wait = true;
+                break;
+            }
+        };
+        for j in 0..num as usize {
+            // SAFETY: `ptr` points to `num` barrier entries of `stride` bytes.
+            let (sync_before, sync_after, access_before) = unsafe {
+                let b = ptr.add(j * stride);
+                let sb = b.cast::<u32>().read_unaligned();
+                let sa = b.add(4).cast::<u32>().read_unaligned();
+                let ab = b.add(8).cast::<u32>().read_unaligned();
+                (sb, sa, ab)
+            };
+            // SYNC_NONE (0) on either side creates no execution dependency.
+            if sync_before == 0 || sync_after == 0 {
+                continue;
+            }
+            if access_before == 0 || (access_before & access_mask) != 0 {
+                needs_wait = true;
+                break;
+            }
+        }
+        if needs_wait {
+            break;
+        }
+    }
+    let counter = if needs_wait { &BARRIERS_KEPT } else { &BARRIERS_ELIDED };
+    let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if total == 1000 || (total % 50_000 == 0) {
+        tracing::info!(
+            kept = BARRIERS_KEPT.load(std::sync::atomic::Ordering::Relaxed),
+            elided = BARRIERS_ELIDED.load(std::sync::atomic::Ordering::Relaxed),
+            "enhanced barrier filtering (VICTORY_EXACT_BARRIERS=0 disables)"
+        );
+    }
+    needs_wait
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+/// first, so only shader/UAV write ordering matters.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if !barrier_groups_need_uav_wait(count, groups) {
+        return;
+    }
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {

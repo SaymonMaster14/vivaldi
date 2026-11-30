@@ -21,7 +21,8 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -160,6 +161,9 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    /// Total console shader container bytes — cheap O(1) Shortest-Job-First
+    /// compile-cost proxy so small PSOs drain first before tail shaders.
+    cost_bytes: usize,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
 }
@@ -275,9 +279,11 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let cost_bytes: usize = shaders.iter().map(|s| s.container.len()).sum();
         Pending {
             screen,
             scene_input,
+            cost_bytes,
             left_out,
             shaders,
             graphics,
@@ -573,32 +579,86 @@ fn slow_limit() -> usize {
     })
 }
 
+/// Min-heap entry ordered by smallest `cost_bytes` first (Shortest-Job-First),
+/// breaking ties in FIFO insertion order (`seq`).
+struct SjfItem {
+    cost: usize,
+    seq: u64,
+    pending: Arc<Pending>,
+}
+
+impl PartialEq for SjfItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost == other.cost && self.seq == other.seq
+    }
+}
+impl Eq for SjfItem {}
+impl PartialOrd for SjfItem {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SjfItem {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other.cost.cmp(&self.cost).then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct SjfQueue {
+    heap: BinaryHeap<SjfItem>,
+    next_seq: u64,
+}
+
+impl SjfQueue {
+    const fn new() -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn push(&mut self, pending: Arc<Pending>) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let cost = pending.cost_bytes;
+        self.heap.push(SjfItem { cost, seq, pending });
+    }
+
+    fn pop(&mut self) -> Option<Arc<Pending>> {
+        self.heap.pop().map(|item| item.pending)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
-    early: VecDeque<Arc<Pending>>,
+    early: SjfQueue,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
-    slow: VecDeque<Arc<Pending>>,
+    slow: SjfQueue,
     slow_now: usize,
     /// Non-screen pipelines currently being compiled by general workers.
     active_non_screen: usize,
-    requested: VecDeque<Arc<Pending>>,
+    requested: SjfQueue,
     /// Tier-0 pipelines waiting to be upgraded to full Tier-1 in the background.
-    upgrade: VecDeque<Arc<Pending>>,
+    upgrade: SjfQueue,
 }
 
 impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
-            early: VecDeque::new(),
-            slow: VecDeque::new(),
+            early: SjfQueue::new(),
+            slow: SjfQueue::new(),
             slow_now: 0,
             active_non_screen: 0,
-            requested: VecDeque::new(),
-            upgrade: VecDeque::new(),
+            requested: SjfQueue::new(),
+            upgrade: SjfQueue::new(),
         }
     }
 
@@ -617,23 +677,23 @@ impl Queue {
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
-            self.requested.push_back(p.clone());
+            self.requested.push(p.clone());
         } else if slow {
-            self.slow.push_back(p.clone());
+            self.slow.push(p.clone());
         } else {
-            self.early.push_back(p.clone());
+            self.early.push(p.clone());
         }
         Some(prev == NOT_QUEUED)
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
-        let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+        let unclaimed = |list: &mut SjfQueue| {
+            std::iter::from_fn(|| list.pop()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self.requested.pop().or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -650,7 +710,7 @@ impl Queue {
         if let Some(p) = self.pop(screens_only, slow_limit) {
             return Some((p, false));
         }
-        if !screens_only && let Some(p) = self.upgrade.pop_front() {
+        if !screens_only && let Some(p) = self.upgrade.pop() {
             return Some((p, true));
         }
         None
@@ -838,7 +898,7 @@ fn workers() -> bool {
                             if tier0_enabled() {
                                 if p.make_fast() {
                                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                                    queue.upgrade.push_back(p.clone());
+                                    queue.upgrade.push(p.clone());
                                     UPGRADING.fetch_add(1, Ordering::Relaxed);
                                     AVAILABLE.notify_all();
                                 }
@@ -1022,5 +1082,27 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn shortest_job_first_pops_smaller_shaders_first() {
+        let with_cost = |cost: usize| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.cost_bytes = cost;
+            Arc::new(p)
+        };
+        let big = with_cost(120_000);
+        let mid_a = with_cost(20_000);
+        let mid_b = with_cost(20_000);
+        let small = with_cost(4_000);
+        let mut queue = Queue::new();
+        for p in [&big, &mid_a, &mid_b, &small] {
+            assert_eq!(queue.push(p, EARLY), Some(true));
+        }
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &small));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &mid_a));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &mid_b));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &big));
+        assert!(queue.pop(false, 1).is_none());
     }
 }

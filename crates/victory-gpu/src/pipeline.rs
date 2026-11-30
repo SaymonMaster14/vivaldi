@@ -133,6 +133,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Single-pass Tier-0 DXIL (`DisableOptimizations = 0x1`) emitted alongside
+    /// `host.dxil` (or loaded from `VSH2` shader cache) without re-translating.
+    pub(crate) dxil_tier0: Option<Vec<u8>>,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -191,7 +194,13 @@ impl Shader {
     }
 
     /// Tier-0 DXIL (`DisableOptimizations = 0x1`) for fast cold compilation.
+    /// Uses the single-pass Tier-0 bytes emitted alongside [`Self::translated`]
+    /// (`0 ms` extra translation); falls back to re-translating only for legacy
+    /// `VSH1` shader cache entries that predated single-pass capture.
     pub(crate) fn dxil_tier0(&self) -> Option<&[u8]> {
+        if let Some(bytes) = self.translated().and_then(|t| t.dxil_tier0.as_deref()) {
+            return Some(bytes);
+        }
         self.dxil_tier0
             .get_or_init(|| {
                 crate::descriptor::host::probe_view_limit();
@@ -226,7 +235,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let (host, dxil_tier0) = crate::shader_cache::host_shader_with_tier0(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -246,6 +255,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        dxil_tier0,
         threads,
         used,
         tables,

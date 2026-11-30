@@ -266,6 +266,29 @@ pub(crate) struct Shader {
 thread_local! {
     /// Per-thread override for [`dxil_disable_opt`], used by Tier-0 fast compilation.
     static DISABLE_OPT_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// When `true`, [`Shader::finish`] also emits a Tier-0 (`DisableOptimizations=0x1`)
+    /// DXIL container from the same lowered module without re-running translation.
+    static CAPTURE_TIER0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Output slot populated by [`Shader::finish`] while [`CAPTURE_TIER0`] is active.
+    static TIER0_OUT: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the current thread while capturing a single-pass Tier-0 DXIL
+/// container (`ShaderFlags::DISABLE_OPTIMIZATIONS = 0x1`) from the final
+/// [`Shader::finish`] call without re-translating the console shader.
+pub fn with_tier0_capture<R>(f: impl FnOnce() -> R) -> (R, Option<Vec<u8>>) {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CAPTURE_TIER0.set(self.0);
+        }
+    }
+    let prev = CAPTURE_TIER0.replace(true);
+    let _reset = Reset(prev);
+    TIER0_OUT.with_borrow_mut(|slot| slot.take());
+    let result = f();
+    let tier0 = TIER0_OUT.with_borrow_mut(|slot| slot.take());
+    (result, tier0)
 }
 
 /// Runs `f` on the current thread with DXIL `ShaderFlags::DISABLE_OPTIMIZATIONS`
@@ -870,11 +893,14 @@ impl Shader {
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
         let mut props = Vec::new();
+        let mut flags_md = None;
         if self.flags != 0 {
             props.push(i32c(&mut self, 0));
             let i64t = self.m.int(64);
             let f = self.m.int_const(i64t, self.flags as i64);
-            props.push(self.m.md_value(f));
+            let md = self.m.md_value(f);
+            flags_md = Some(md);
+            props.push(md);
         }
         if let Some(g) = self.geometry {
             // Input primitive (3: triangles), maximum vertices, stream
@@ -913,13 +939,13 @@ impl Shader {
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
         }
-        let props =
-            (!props.is_empty()).then(|| self.m.md_node(props.into_iter().map(Some).collect()));
+        let props_ops: Vec<Option<Md>> = props.into_iter().map(Some).collect();
+        let props = (!props_ops.is_empty()).then(|| self.m.md_node(props_ops.clone()));
         let main = self.m.md_value(self.main);
-        let name = self.m.md_str("main");
+        let entry_name = self.m.md_str("main");
         let entry = self
             .m
-            .md_node(vec![Some(main), Some(name), sigs, resources, props]);
+            .md_node(vec![Some(main), Some(entry_name), sigs, resources, props]);
 
         let ident_str = match std::env::var("VICTORY_DXIL_SALT").ok() {
             Some(s) if !s.is_empty() => format!("victory-{s}"),
@@ -1022,7 +1048,56 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let built = container::build(&parts);
+
+        if CAPTURE_TIER0.get() {
+            let tier0 = if self.flags & flags::DISABLE_OPTIMIZATIONS != 0 {
+                built.clone()
+            } else {
+                let i64t = self.m.int(64);
+                let f0 = self
+                    .m
+                    .int_const(i64t, (self.flags | flags::DISABLE_OPTIMIZATIONS) as i64);
+                if let Some(md) = flags_md {
+                    self.m.set_md_value(md, f0);
+                } else {
+                    let tag0 = i32c(&mut self, 0);
+                    let f0_md = self.m.md_value(f0);
+                    if let Some(pmd) = props {
+                        let mut new_ops = Vec::with_capacity(props_ops.len() + 2);
+                        new_ops.push(Some(tag0));
+                        new_ops.push(Some(f0_md));
+                        new_ops.extend(props_ops);
+                        self.m.set_md_node(pmd, new_ops);
+                    } else {
+                        let new_props = self.m.md_node(vec![Some(tag0), Some(f0_md)]);
+                        self.m.set_md_node(
+                            entry,
+                            vec![Some(main), Some(entry_name), sigs, resources, Some(new_props)],
+                        );
+                    }
+                }
+                let bitcode0 = self.m.write();
+                let mut dxil0 = Vec::with_capacity(24 + bitcode0.len());
+                dxil0.extend((kind << 16 | 0x66).to_le_bytes());
+                dxil0.extend((((24 + bitcode0.len()) / 4) as u32).to_le_bytes());
+                dxil0.extend(b"DXIL");
+                dxil0.extend(0x106u32.to_le_bytes());
+                dxil0.extend(16u32.to_le_bytes());
+                dxil0.extend((bitcode0.len() as u32).to_le_bytes());
+                dxil0.extend(&bitcode0);
+                let mut parts0: Vec<(&[u8; 4], &[u8])> =
+                    vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
+                if self.mesh.is_some() {
+                    parts0.push((b"PSG1", &psg1));
+                }
+                parts0.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil0)]);
+                container::build(&parts0)
+            };
+            TIER0_OUT.with_borrow_mut(|slot| *slot = Some(tier0));
+        }
+
+        built
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

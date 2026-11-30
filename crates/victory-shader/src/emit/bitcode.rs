@@ -511,9 +511,16 @@ impl Module {
         self.mds.push(MdDef::Value(ty, v));
         Md(self.mds.len() as u32 - 1)
     }
+    pub fn set_md_value(&mut self, md: Md, v: V) {
+        let ty = self.type_of(v);
+        self.mds[md.0 as usize] = MdDef::Value(ty, v);
+    }
     pub fn md_node(&mut self, ops: Vec<Option<Md>>) -> Md {
         self.mds.push(MdDef::Node(ops));
         Md(self.mds.len() as u32 - 1)
+    }
+    pub fn set_md_node(&mut self, md: Md, ops: Vec<Option<Md>>) {
+        self.mds[md.0 as usize] = MdDef::Node(ops);
     }
     pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
